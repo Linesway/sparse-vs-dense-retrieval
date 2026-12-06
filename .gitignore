@@ -206,5 +206,6 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-# Quiz
+# Generated data and outputs
 datasets/
+results/

@@ -1,126 +1,125 @@
-# R2L Lab Onboarding Quiz
+# Sparse vs. Dense Retrieval on BEIR SciFact
 
-Welcome to the R2L Lab! This quiz is designed to be a challenging and educational experience that will test your ability to quickly ramp up on a new topic, synthesize information, and apply your knowledge to a practical coding problem. It covers fundamental concepts in information retrieval that are central to our work on Retrieval-Augmented Generation (RAG) and building generalist AI agents.
+A head-to-head comparison of a classic **sparse** retriever (BM25) and a **dense** bi-encoder retriever
+(`all-MiniLM-L6-v2` + FAISS) on [SciFact](https://github.com/allenai/scifact), a scientific
+claim-verification dataset from the [BEIR](https://github.com/beir-cellar/beir) benchmark.
 
-The quiz is divided into two parts. Please complete both.
+Each retriever returns the top 100 abstracts for each of the 300 test claims, and both are scored with the
+same standard BEIR evaluation (nDCG, Recall, MAP, MRR).
 
----
+## Results
 
+SciFact test split: 300 queries over 5,183 documents. Bold marks the better score.
 
-## Part 1: Literature Review
+| Metric      | BM25 (sparse) | MiniLM + FAISS (dense) |
+|-------------|:-------------:|:----------------------:|
+| nDCG@10     | **0.652**     | 0.645                  |
+| nDCG@100    | 0.676         | **0.677**              |
+| MRR@10      | **0.619**     | 0.605                  |
+| MAP@10      | **0.607**     | 0.596                  |
+| Recall@10   | 0.774         | **0.783**              |
+| Recall@100  | 0.873         | **0.925**              |
 
+| Cost (CPU, single run)        | BM25        | Dense                                |
+|-------------------------------|-------------|--------------------------------------|
+| Indexing                      | 0.4 s       | 62 s (encoding 5,183 docs) + <0.01 s FAISS |
+| Retrieval, all 300 queries    | 3.6 s       | 0.5 s (encode + exact search)        |
+| Index size                    | in-memory token lists | 8.0 MB (5,183 × 384 float32) |
+| Model download                | none        | ~90 MB                               |
 
-### Objective
+### Discussion
 
-The goal of this exercise is to assess your ability to quickly learn a new domain, synthesize information from seminal works, and articulate complex ideas clearly and concisely. You will conduct a focused literature review on sparse retrieval, dense retrieval, and their role in Retrieval-Augmented Generation (RAG).
+**The two are close on ranking quality, but dense retrieval wins clearly on recall.** BM25 is slightly
+better at putting the single best abstract near the top (nDCG@10, MRR@10). The dense retriever finds more
+of the relevant abstracts overall: Recall@100 is 0.925 against 0.873, so it misses about 40% fewer.
 
+**Why BM25 holds up so well here.** SciFact claims and the abstracts that support them share precise
+technical vocabulary: gene and protein names, drug names, numbers. An exact match on a rare term like
+"TNF-α" or "CRISPR" carries a lot of signal, and BM25's IDF weighting rewards it. `all-MiniLM-L6-v2` is a
+small general-domain model trained mostly on web and Q&A text. It has never been tuned on biomedical
+language, and its tokenizer splits rare scientific terms into subword pieces. It also truncates documents
+at 256 word pieces, so the end of a long abstract is never seen. This matches the BEIR paper's central
+finding that dense retrievers often fail to beat BM25 out of domain.
 
-### Core Readings
+**Why dense wins on recall.** Some claims are paraphrases of their evidence ("reduces risk" against "lower
+incidence", for example). These share few exact terms, so BM25 scores them low, while the embedding
+model can still place them close together. That shows up deeper in the ranking, at Recall@100.
 
-You may seek out other works as you see fit, but your review **must** cover the following papers:
+**Trade-offs.**
+- **Speed:** BM25 indexes in under a second on a CPU. Dense indexing needs a neural forward pass over
+  every document, about 150x slower here, and becomes a real cost at scale without a GPU. At query time
+  the order flips: one batched matrix multiply in FAISS beats scoring every document per query with
+  `rank-bm25`, a pure-Python implementation. An inverted-index engine such as Lucene/Pyserini would make
+  BM25 queries much faster too.
+- **Memory:** dense indexes cost `n_docs × dim × 4` bytes (8 MB here, but about 1.5 GB per million
+  documents at 384 dimensions). The model also has to be loaded. BM25 needs only the term statistics.
+- **Robustness:** BM25 has no training data, so nothing can shift out of domain, and it handles unseen
+  terms gracefully. Dense quality depends heavily on how well the training domain matches the corpus.
+- **For RAG:** the results suggest a **hybrid** (fusing BM25 and dense scores, for example with
+  reciprocal rank fusion), or dense first-stage retrieval followed by a cross-encoder reranker. That
+  combines dense's recall with BM25's precision on exact terms.
 
-1.  **Sparse Retrieval (BM25):** Jones, K. S. (1976). [Relevance Weighting of Search Terms](https://www.staff.city.ac.uk/~sbrp622/papers/RSJ76.pdf). *Journal of documentation*.
-2.  **Dense Retrieval (DPR):** Karpukhin, V., et al. (2020). [Dense Passage Retrieval for Open-Domain Question Answering](https://arxiv.org/abs/2004.04906). *EMNLP*.
-3.  **Retrieval-Augmented Generation (RAG):** Lewis, P., et al. (2020). [Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks](https://arxiv.org/abs/2005.11401). *NeurIPS*.
+## Project structure
 
+```
+.
+├── evaluation.py              # Standard BEIR evaluation script (provided, unmodified)
+├── requirements.txt
+├── scripts/
+│   ├── common.py              # Data loading, document formatting, result saving, timing
+│   ├── download_data.py       # Downloads SciFact into datasets/scifact
+│   ├── sparse_retrieval.py    # BM25 (rank-bm25): index corpus, retrieve top-100 per query
+│   └── dense_retrieval.py     # MiniLM embeddings + FAISS exact inner-product search
+├── datasets/                  # (created by download_data.py, gitignored)
+└── results/                   # (created by the retrievers, gitignored)
+```
 
-### Task
+### Implementation notes
 
-Write a literature review that addresses the following questions. Your review should be well-structured, with clear citations where relevant.
+- **Documents** are represented as `title + " " + text`, the BEIR convention.
+- **BM25:** `BM25Okapi` with `k1=1.5`, `b=0.75`, lowercase `\w+` tokenization and no stemming or stopword
+  removal. The top 100 are picked with `argpartition` rather than a full sort.
+- **Dense:** embeddings are L2-normalized, so FAISS `IndexFlatIP` (inner product) equals cosine similarity.
+  The search is exact (brute force). That is appropriate for about 5k documents; at millions of documents
+  you'd switch to an approximate index such as IVF or HNSW.
+- **Output format:** `{query_id: {doc_id: score}}` JSON for the `test` split, as `evaluation.py` expects.
 
-For each of the three topics (Sparse Retrieval, Dense Retrieval, and RAG), please answer the following:
+## Setup and usage
 
-*   **What are the authors trying to do?** Articulate their objectives.
-*   **How was it done prior to their work, and what were the limits of current practice?**
-*   **What is new in their approach, and why do they think it will be successful?**
-*   **What are the mid-term and final “exams” to check for success?** (i.e., How is the method evaluated?)
-
-Additionally, please provide a concluding section that synthesizes the information from all three papers:
-
-*   **Who cares? What difference does the author's results make?** Discuss the broader impact of these technologies.
-*   **What are the risks?** What are the potential failure modes or downsides of these approaches?
-*   **Synthesis:** Briefly explain how these three technologies fit together. How do sparse and dense retrieval support the RAG framework? What are the pros and cons of using one retrieval method over the other in a RAG system?
-
-
-### Deliverable
-
-Please provide your literature review as a PDF document. There is no strict page limit, but we value conciseness and clarity. Aim for a submission that is thorough yet easy to digest.
-
-
----
-
-
-## Part 2: Implementation Challenge
-
-
-### Objective
-
-The goal of this exercise is to evaluate your practical coding and problem-solving skills. You will implement and evaluate two fundamental information retrieval methods: a sparse retriever (BM25) and a dense retriever. This will give you hands-on experience with the trade-offs between these two approaches.
-
-
-### Task
-
-You are tasked with building two retrieval systems and evaluating them on a standard benchmark dataset. We recommend using the **SciFact** dataset, which is part of the BEIR benchmark. It is a good size for this exercise and has a clear fact-checking task.
-
-Your implementation should be in Python. You are free to use any libraries you see fit, but we recommend the following for a straightforward implementation:
-*   `beir`: For downloading the dataset.
-*   `rank-bm25`: For the sparse retrieval implementation.
-*   `sentence-transformers`: For the dense retrieval implementation.
-*   `faiss-cpu` or `faiss-gpu`: For efficient similarity search in dense retrieval.
-
-
-### Steps
-
-1.  **Set up your environment:**
-    *   Create a `requirements.txt` file listing all your dependencies.
-
-2.  **Download the data:**
-    *   Write a script to download the `scifact` dataset using the `beir` library.
-
-3.  **Implement Sparse Retrieval:**
-    *   Create a script that:
-        *   Loads the SciFact corpus and queries.
-        *   Indexes the corpus using BM25.
-        *   For each query, retrieves the top 100 most relevant documents.
-        *   Saves the results on the `test` split in the format expected by the `beir` evaluation tool (a JSON file where keys are query IDs and values are dictionaries of doc IDs and scores).
-
-4.  **Implement Dense Retrieval:**
-    *   Create a script that:
-        *   Loads the SciFact corpus and queries.
-        *   Uses a pre-trained `sentence-transformers` model (e.g., `all-MiniLM-L6-v2`) to embed the entire corpus.
-        *   Builds a FAISS index for the corpus embeddings.
-        *   For each query, embeds the query and uses the FAISS index to retrieve the top 100 most similar documents.
-        *   Saves the results on the `test` split in the same format as the sparse retriever.
-
-5.  **Evaluate the Retrievers:**
-    *   We have provided a standardized evaluation script, `evaluation.py`. Use it to evaluate your two retrieval systems. This ensures that all candidates are evaluated in the same way.
-
-
-### How to Run the Evaluation
-
-Once you have generated the results files for your sparse and dense retrievers, you can run the evaluation script as follows:
+Requires Python 3.10+. Tested on Python 3.14, CPU only.
 
 ```bash
-# First, make sure you have downloaded the dataset.
-# Let's assume it's in a directory called 'datasets/scifact'.
+# 1. Create an environment and install dependencies
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
 
-# Evaluate the sparse retriever
+# 2. Download SciFact (~3 MB) into datasets/scifact
+python scripts/download_data.py
+
+# 3. Run the retrievers (writes results/sparse_results.json and results/dense_results.json)
+python scripts/sparse_retrieval.py
+python scripts/dense_retrieval.py   # downloads all-MiniLM-L6-v2 on first run
+
+# 4. Evaluate
 python evaluation.py datasets/scifact results/sparse_results.json
-
-# Evaluate the dense retriever
 python evaluation.py datasets/scifact results/dense_results.json
 ```
-The script will print the evaluation scores (nDCG@10, Recall@100, and MRR) to the console.
 
-### Deliverable
+Both retrievers take `--data-dir`, `--out` and `--top-k`. `sparse_retrieval.py` also takes `--k1` and
+`--b`, and `dense_retrieval.py` takes `--model`, `--batch-size` and `--device`. Run any script with `-h`
+for details.
 
-Please submit your solution as a **single zip file**. The zip file should contain:
+`evaluation.py` reports nDCG, MAP, Recall and Precision. The MRR figures above come from BEIR's
+`EvaluateRetrieval.evaluate_custom(qrels, results, [10, 100], metric="mrr")`.
 
-*   All your Python scripts (for downloading data, sparse retrieval, and dense retrieval).
-*   Your `requirements.txt` file.
-*   A `README.md` file that:
-    *   Briefly explains your project structure.
-    *   Provides clear, step-by-step instructions on how to set up the environment and run your code to generate the retrieval results.
-    *   Includes a brief discussion of your results. Which retriever performed better? Why do you think that is? What are the performance trade-offs (e.g., speed, memory, retrieval quality) you observed?
+## References
 
-Do **not** include the downloaded dataset in your zip file. Your instructions should be clear enough that we can download it ourselves. We will run your scripts and then use the provided `evaluation.py` to verify your results.
+- Robertson, S. E., & Spärck Jones, K. (1976). Relevance weighting of search terms. *JASIS*.
+- Karpukhin, V., et al. (2020). Dense Passage Retrieval for Open-Domain Question Answering. *EMNLP*.
+- Lewis, P., et al. (2020). Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks. *NeurIPS*.
+- Thakur, N., et al. (2021). BEIR: A Heterogeneous Benchmark for Zero-shot Evaluation of Information
+  Retrieval Models. *NeurIPS Datasets and Benchmarks*.
+- Wadden, D., et al. (2020). Fact or Fiction: Verifying Scientific Claims. *EMNLP*.
+
+`evaluation.py` and the original task description come from the R2L Lab onboarding quiz.
